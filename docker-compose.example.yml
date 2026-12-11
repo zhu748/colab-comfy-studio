@@ -1,9 +1,14 @@
 name: colab-gpu-studio
+x-colab-proxy-environment: &colab-proxy-environment
+  COLAB_PROXY_URL: ${COLAB_PROXY_URL:-}
+  COLAB_PROXY_PORT: ${COLAB_PROXY_PORT:-18790}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
 x-studio: &studio
   image: &studio-image ${STUDIO_IMAGE:-ghcr.io/naoya666/colab-comfy-studio:v0.5.2}
   build: .
   env_file: .env
   environment:
+    <<: *colab-proxy-environment
     DATABASE_URL: sqlite:////data/studio.db
     DATA_DIR: /data
     COLAB_PROXY_HOST: ${COLAB_PROXY_HOST:-colab-proxy}
@@ -18,6 +23,8 @@ x-studio: &studio
 services:
   api:
     <<: *studio
+    depends_on:
+      colab-proxy: {condition: service_healthy, required: false}
     mem_limit: 1024m
     ports: ["${BIND_IP:-127.0.0.1}:${BIND_PORT:-8788}:8788"]
     healthcheck:
@@ -45,10 +52,16 @@ services:
     image: *studio-image
     build: .
     command: [python, -m, app.gpu.colab_proxy, --listen-host, '0.0.0.0']
-    env_file: .env
+    environment: *colab-proxy-environment
     volumes:
       - ./secrets:/run/studio-secrets:ro
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -m, app.gpu.colab_proxy, --check-ready]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 40s
     mem_limit: 384m
     pids_limit: 128
     security_opt: [no-new-privileges:true]

@@ -3,6 +3,7 @@ WORKDIR /src
 COPY proxybridge/go.mod proxybridge/go.sum ./
 RUN go mod download
 COPY proxybridge/*.go ./
+RUN go test ./...
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT

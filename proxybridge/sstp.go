@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -13,7 +12,6 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Asutorufa/yuhaiin/pkg/net/proxy/sstp"
@@ -36,9 +34,6 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		if !x509.NewCertPool().AppendCertsFromPEM(pem) {
 			return nil, nil, errors.New("ca_invalid_pem")
 		}
-		// ENG-P3-3：Setenv 失败（如 CA 路径含 NUL）不能静默——否则
-		// 自定义 CA 悄悄失效，TLS 验证回退到系统根，用户以为已钉住
-		// 私有 CA 实则没有。受控错误码，Python 侧 known 映射展示。
 		if err := os.Setenv("SSL_CERT_FILE", c.CAFile); err != nil {
 			return nil, nil, errors.New("ca_setenv_failed")
 		}
@@ -67,14 +62,17 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		// HTTP a fresh 30 seconds after a slow TCP connection. The library's
 		// HTTP handshake does not itself watch the context.
 		deadline, _ := handshakeCtx.Deadline()
-		raw.SetDeadline(deadline)
+		if err := raw.SetDeadline(deadline); err != nil {
+			raw.Close()
+			return nil, err
+		}
 		stop := context.AfterFunc(ctx, func() { raw.Close() })
 		carrier = &managedConn{Conn: raw, cleanup: func() { stop() }}
 		return carrier, nil
 	}
 	session, result, err := sstp.Dial(handshakeCtx, sstp.Config{
 		Server: c.ServerName, Port: c.Port, Username: c.Username, Password: c.Password,
-		TUNName: name, SkipVerify: c.Insecure, DialContext: carrierDial,
+		TUNName: name, DialContext: carrierDial,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -92,6 +90,12 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		if handshakeCtx.Err() != nil || (errors.As(err, &timeout) && timeout.Timeout()) {
 			return nil, nil, errors.New("sstp_handshake_timeout")
 		}
+		var unknownCA x509.UnknownAuthorityError
+		var hostname x509.HostnameError
+		var invalidCert x509.CertificateInvalidError
+		if errors.As(err, &unknownCA) || errors.As(err, &hostname) || errors.As(err, &invalidCert) {
+			return nil, nil, errors.New("sstp_tls_failed_check_ca_sni")
+		}
 		return nil, nil, errors.New("sstp_handshake_failed_check_tls_credentials_and_mschapv2")
 	}
 	if handshakeCtx.Err() != nil {
@@ -99,17 +103,19 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		packets.Close()
 		return nil, nil, errors.New("sstp_handshake_timeout")
 	}
-	carrier.SetDeadline(time.Time{})
+	if err := carrier.SetDeadline(time.Time{}); err != nil {
+		session.Close()
+		packets.Close()
+		return nil, nil, errors.New("sstp_carrier_deadline_failed")
+	}
 	ip, valid := netip.AddrFromSlice(result.AssignedIP)
-	if !valid || !ip.Unmap().Is4() {
+	if !valid || !ip.Unmap().Is4() || ip.IsUnspecified() {
 		session.Close()
 		packets.Close()
 		return nil, nil, errors.New("sstp_ipv4_address_missing")
 	}
 	mtu := c.MTU
-	if mtu == 0 || mtu > 1400 {
-		// ENG-P3-1：配置校验已收紧到 576–1400（main.go），这里的钳位
-		// 只剩 mtu==0 的默认路径；保留上限防御以防未来校验回退。
+	if mtu == 0 {
 		mtu = 1400
 	}
 	network, err := wireguard.CreateLightweightNetTUN([]netip.Prefix{netip.PrefixFrom(ip.Unmap(), 32)}, mtu)
@@ -121,55 +127,55 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 	packets.attach(network)
 	go func() {
 		session.Wait(ctx)
-		cancel() // Fail closed: the helper exits when the VPN session ends.
+		if ctx.Err() == nil {
+			diagnostic("sstp_session_ended")
+			cancel()
+		}
 	}()
 	dial := func(ctx context.Context, target string) (net.Conn, error) {
-		conn, err := dialResolved(ctx, target, true, func(ctx context.Context, peer *net.TCPAddr) (net.Conn, error) {
-			return network.DialContextTCP(ctx, peer)
+		return dialResolved(ctx, target, true, func(ctx context.Context, peer *net.TCPAddr) (net.Conn, error) {
+			conn, err := network.DialContextTCP(ctx, peer)
+			if err != nil {
+				return nil, protocolError{"sstp_target_connect_failed", err}
+			}
+			return conn, nil
 		})
-		if err != nil {
-			return nil, protocolError{"sstp_target_connect_failed", fmt.Errorf("source %s, packets sent %d / received %d: %w", result.AssignedIP, packets.sent.Load(), packets.received.Load(), err)}
-		}
-		return conn, nil
 	}
 	return dial, func() { session.Close(); packets.Close() }, nil
 }
 
 type sstpPackets struct {
-	ready          chan struct{}
-	closed         chan struct{}
-	network        atomic.Pointer[wireguard.LightweightNetTun]
-	once           sync.Once
-	sent, received atomic.Uint64
+	ready   chan struct{}
+	closed  chan struct{}
+	mu      sync.Mutex
+	network *wireguard.LightweightNetTun
 }
 
 func newSSTPPackets() *sstpPackets {
 	return &sstpPackets{ready: make(chan struct{}), closed: make(chan struct{})}
 }
 func (p *sstpPackets) attach(n *wireguard.LightweightNetTun) {
-	p.network.Store(n)
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	select {
 	case <-p.closed:
 		n.Close()
 	default:
+		p.network = n
+		close(p.ready)
 	}
-	close(p.ready)
 }
 func (p *sstpPackets) await() (*wireguard.LightweightNetTun, error) {
 	select {
 	case <-p.closed:
 		return nil, io.ErrClosedPipe
 	case <-p.ready:
-		// ready 与 closed 同时就绪时，select 在就绪分支间伪随机选择，
-		// 约一半概率把已 Close 的 tun 当可用返回（go1.27.4 的调度
-		// 时序在 CI 上稳定踩中）。命中 ready 后必须复检 closed，
-		// 「已关闭必错」的语义不得依赖调度时序。
 		select {
 		case <-p.closed:
 			return nil, io.ErrClosedPipe
 		default:
 		}
-		return p.network.Load(), nil
+		return p.network, nil
 	}
 }
 func (p *sstpPackets) Read(b []byte) (int, error) {
@@ -177,11 +183,7 @@ func (p *sstpPackets) Read(b []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	size, err := n.ReadPacket(b)
-	if size > 0 {
-		p.sent.Add(1)
-	}
-	return size, err
+	return n.ReadPacket(b)
 }
 func (p *sstpPackets) Write(b []byte) (int, error) {
 	n, err := p.await()
@@ -192,15 +194,19 @@ func (p *sstpPackets) Write(b []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	p.received.Add(1)
 	return len(b), nil
 }
 func (p *sstpPackets) Close() error {
-	p.once.Do(func() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-p.closed:
+		return nil
+	default:
 		close(p.closed)
-		if n := p.network.Load(); n != nil {
-			n.Close()
-		}
-	})
+	}
+	if p.network != nil {
+		p.network.Close()
+	}
 	return nil
 }

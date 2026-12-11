@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -46,59 +45,54 @@ type protocolError struct {
 }
 
 func (e protocolError) Error() string {
-	// The SSTP wrapper only carries its own diagnostics (assigned IP, packet
-	// counters, dial error text); nothing peer-supplied flows in here, so the
-	// cause is safe to surface. Returning the bare code discarded it.
-	if e.cause == nil {
-		return e.code
-	}
-	return e.code + ": " + e.cause.Error()
+	return e.code
 }
 func (e protocolError) Unwrap() error { return e.cause }
 
-var diagnostics atomic.Uint32
-
-// ENG-P3-3（2026-11 审查）：诊断上限从「进程生命周期 128 条」改为
-// 「每类 code 至多 8 条 + 全局 128 条兑底」。旧硬上限永不复位，长运行
-// 进程在早期噪声（如瞬时 DNS 抖动）耗尽配额后，新出现的错误模式全部
-// 静默——恰好是后期最需要看到的。code 集合来自本包受控错误串与少数
-// 库错误（context canceled 等），天然有界；防御性限制 map 宺量。
 var (
 	diagMu     sync.Mutex
 	diagByCode = make(map[string]int)
+	diagWindow time.Time
+	diagTotal  int
 )
 
 const (
 	diagPerCodeLimit = 8
 	diagGlobalLimit  = 128
-	diagMaxCodes     = 256
 )
 
-// Diagnostic messages are controlled codes: peer-provided errors can contain
-// echoed credentials. Bound output even when an offline node is retried often.
-// protocolError renders as "code: cause" where the cause may carry TURN reason
-// phrases — keep only the code token, and collapse anything else to a single
-// line defensively (newlines enable log forgery; 2026-11 G-4).
-func diagnostic(message string) {
-	if idx := strings.Index(message, ": "); idx > 0 {
-		message = message[:idx]
-	}
-	if idx := strings.IndexAny(message, "\r\n\x00"); idx >= 0 {
-		message = message[:idx]
-	}
+// Callers log bridge-defined codes. Reset the quota so a long-running process
+// can report failures after earlier bursts.
+func diagnostic(code string) {
 	diagMu.Lock()
-	if len(diagByCode) < diagMaxCodes {
-		n := diagByCode[message]
-		if n >= diagPerCodeLimit {
-			diagMu.Unlock()
-			return
-		}
-		diagByCode[message] = n + 1
+	defer diagMu.Unlock()
+	if time.Since(diagWindow) >= time.Minute {
+		diagWindow = time.Now()
+		diagTotal = 0
+		clear(diagByCode)
 	}
-	diagMu.Unlock()
-	if diagnostics.Add(1) <= diagGlobalLimit {
-		fmt.Fprintln(os.Stderr, message)
+	if diagByCode[code] < diagPerCodeLimit && diagTotal < diagGlobalLimit {
+		diagByCode[code]++
+		diagTotal++
+		fmt.Fprintln(os.Stderr, code)
 	}
+}
+
+func reportError(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	code := err.Error()
+	// Raw transport errors and peer reason strings may contain sensitive data.
+	if len(code) > 64 || strings.IndexFunc(code, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_')
+	}) >= 0 {
+		code = "proxy_network_error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		code = "proxy_timeout"
+	}
+	diagnostic(code)
 }
 
 func main() {
@@ -112,7 +106,7 @@ func main() {
 	// Dependencies use slog too; protocol diagnostics must never print secrets.
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := run(*path); err != nil {
-		diagnostic(err.Error())
+		reportError(err)
 		os.Exit(1)
 	}
 }
@@ -129,20 +123,18 @@ func run(path string) error {
 	var cfg config
 	err := json.NewDecoder(io.LimitReader(f, 65536)).Decode(&cfg)
 	f.Close()
-	if err != nil || cfg.Server == "" || cfg.Port < 1 || cfg.Port > 65535 ||
+	if err != nil || cfg.Insecure || cfg.Server == "" || cfg.Port < 1 || cfg.Port > 65535 ||
 		cfg.ListenPort < 1 || cfg.ListenPort > 65535 {
 		return errors.New("invalid_config")
 	}
 	// SSTP authenticates with MS-CHAPv2, so it always needs credentials.
 	// TURN/TURNS may omit them on open servers that accept unauthenticated
 	// allocations; those use the anonymous dialer chosen below.
-	if cfg.Scheme == "sstp" && (cfg.Username == "" || cfg.Password == "") {
+	if (cfg.Username == "") != (cfg.Password == "") ||
+		(cfg.Username == "" && (cfg.Scheme == "sstp" || cfg.Realm != "")) {
 		return errors.New("invalid_config")
 	}
 	if cfg.Scheme == "sstp" && cfg.MTU != 0 && (cfg.MTU < 576 || cfg.MTU > 1400) {
-		// ENG-P3-1：与 sstp.go 的 TUN 钳位上限对齐。旧校验允许
-		// 576–9000，但用户态栈无条件钳到 1400——1400–9000 的配置
-		// 被无声改写；收紧后超限配置在启动期即报 invalid_config。
 		return errors.New("invalid_config")
 	}
 	if cfg.ServerName == "" {
@@ -171,24 +163,9 @@ func run(path string) error {
 	var closeTunnel func()
 	switch cfg.Scheme {
 	case "turn", "turns":
-		tlsConfig, err := cfg.tlsConfig()
+		dial, err = cfg.startTURN(ctx)
 		if err != nil {
 			return err
-		}
-		// One probe decides the client flavor: open servers that accept
-		// unauthenticated allocations break the Pion client (it expects
-		// a 401 challenge first), so they get the raw dialer instead.
-		mode, err := detectTURNMode(ctx, cfg, tlsConfig)
-		if err != nil {
-			return errors.New("turn_probe_failed_check_server")
-		}
-		dial = func(ctx context.Context, target string) (net.Conn, error) {
-			return dialResolved(ctx, target, false, func(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
-				if mode == "anonymous" {
-					return cfg.dialTURNAnonymous(ctx, addr, tlsConfig)
-				}
-				return cfg.dialTURN(ctx, addr, tlsConfig)
-			})
 		}
 		closeTunnel = func() {}
 	case "sstp":
@@ -211,6 +188,11 @@ func run(path string) error {
 	return serveSOCKS(ctx, listener, dial, cfg.ListenUser, cfg.ListenPass)
 }
 
+var (
+	errTargetDNS    = errors.New("target_dns_failed")
+	errTargetFamily = errors.New("target_address_family_unsupported")
+)
+
 // Resolve locally and pass only numeric targets to protocol clients. The helper
 // never uses the ordinary TCP dialer for a target connection.
 func dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(context.Context, *net.TCPAddr) (net.Conn, error)) (net.Conn, error) {
@@ -226,7 +208,10 @@ func dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(c
 	// with an uninitialized bootstrap resolver (see dns.go).
 	ips, err := systemResolver.LookupIPAddr(ctx, host)
 	if err != nil {
-		return nil, errors.New("target_dns_failed")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errTargetDNS
 	}
 	// Prefer IPv4 for common IPv4-only relays and SSTP IPCP networks.
 	var ordered []net.IPAddr
@@ -239,13 +224,9 @@ func dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(c
 	}
 	if len(ordered) == 0 {
 		if len(ips) == 0 {
-			// DNS succeeded but returned no usable A/AAAA record.
-			return nil, errors.New("target_dns_failed")
+			return nil, errTargetDNS
 		}
-		// DNS 本身成功，但 ipv4Only（SSTP IPCP 只承载 IPv4）把全部
-		// 地址过滤掉了（如仅有 AAAA 记录的目标）——这不是解析失败
-		// （2026-11 G-1：旧实现统一误报 target_dns_failed，误导排障）。
-		return nil, errors.New("target_address_family_unsupported")
+		return nil, errTargetFamily
 	}
 	err = errors.New("target_dial_failed")
 	for i, ip := range ordered {

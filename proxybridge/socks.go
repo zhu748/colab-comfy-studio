@@ -41,8 +41,6 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc, usern
 	// other incoming connection) for the full 5-second refusal deadline.
 	// Beyond the pool, saturated connections are dropped without a reply.
 	refusals := make(chan struct{}, 64)
-	var refusers sync.WaitGroup
-	defer refusers.Wait()
 	// ENG-P2-2：瞬时 accept 错误有界退避重试（100ms × 10 次，成功即复位
 	// 计数）；仅持续性错误（listener 真正不可用）才终止进程。
 	transientAccepts := 0
@@ -82,11 +80,13 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc, usern
 			// apart from a network error and fail over correctly.
 			select {
 			case refusals <- struct{}{}:
-				refusers.Add(1)
+				workers.Add(1)
 				go func() {
-					defer refusers.Done()
+					defer workers.Done()
 					defer func() { <-refusals }()
 					defer conn.Close()
+					stop := context.AfterFunc(ctx, func() { conn.Close() })
+					defer stop()
 					refuseOverloaded(conn, username, password)
 				}()
 			default:
@@ -175,7 +175,9 @@ func authenticateSOCKS(conn net.Conn, username, password string) bool {
 }
 
 func handleSOCKS(ctx context.Context, conn net.Conn, dial dialFunc, username, password string) {
-	conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return
+	}
 	if !authenticateSOCKS(conn, username, password) {
 		return
 	}
@@ -217,17 +219,21 @@ func handleSOCKS(ctx context.Context, conn net.Conn, dial dialFunc, username, pa
 	if _, err := io.ReadFull(conn, port); err != nil {
 		return
 	}
+	if port[0] == 0 && port[1] == 0 {
+		socksReply(conn, 1)
+		return
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	upstream, err := dial(dialCtx, net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
 	cancel()
 	if err != nil {
-		diagnostic(err.Error())
+		reportError(err)
 		// ENG-P2-1（2026-11 审查）：握手期设的 30 秒 deadline 从 Accept
 		// 后起算，拨号叉把预算耗尽时连接 deadline 已过期，失败码写不
 		// 出去——Python 只能看到裸 reset，无法按错误码 failover。
 		// 写回包前刷新 deadline，保住「按失败码切换节点」的契约。
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
-		socksReply(conn, 1)
+		socksReply(conn, socksConnectError(err))
 		return
 	}
 	defer upstream.Close()
@@ -238,7 +244,23 @@ func handleSOCKS(ctx context.Context, conn net.Conn, dial dialFunc, username, pa
 	if err := socksReply(conn, 0); err != nil {
 		return
 	}
-	conn.SetDeadline(time.Time{})
-	upstream.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return
+	}
 	relay(conn, upstream)
+}
+
+func socksConnectError(err error) byte {
+	switch {
+	case errors.Is(err, errTargetFamily):
+		return 8
+	case errors.Is(err, errTargetDNS), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, context.DeadlineExceeded):
+		return 4
+	case errors.Is(err, syscall.ENETUNREACH):
+		return 3
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return 5
+	default:
+		return 1
+	}
 }

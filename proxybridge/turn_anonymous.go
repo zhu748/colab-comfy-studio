@@ -9,9 +9,8 @@ package main
 // bare success response, so Pion fails with an attribute error even though
 // the allocation succeeded.
 //
-// At startup the bridge probes the server with one raw Allocate request.
-// Success selects the raw dialer below; an error response (401/438/...)
-// selects the Pion client. The raw dialer mirrors Pion's RFC 6062 flow
+// When credentials are omitted the bridge verifies an anonymous allocation
+// at startup. The raw dialer mirrors Pion's RFC 6062 flow
 // without credentials: Allocate, Connect(peer), then a second connection
 // running ConnectionBind, followed by application bytes and periodic
 // Refresh requests that fail closed.
@@ -21,7 +20,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -42,35 +40,43 @@ func (s peerAddrSetter) AddTo(m *stun.Message) error {
 	return stun.XORMappedAddress(s).AddToAs(m, stun.AttrXORPeerAddress)
 }
 
-// rawSTUNTransaction writes one request and reads the response carrying the
-// same transaction ID. STUN-over-TCP framing: 20-byte header, then the
-// announced length.
-//
-// The control connection is not request/response exclusive: any peer that
-// hits the relayed transport address makes the server emit an unsolicited
-// ConnectionAttempt indication (RFC 6062 section 6.2.2), and retransmitted
-// responses to earlier transactions can still arrive. Reading exactly one
-// message used to consume such traffic as the reply, failing the Refresh,
-// killing the allocation and desynchronizing the stream. Unsolicited
-// messages are therefore read past; the connection deadline bounds the loop.
+func readSTUN(conn io.Reader) (*stun.Message, error) {
+	var header [stunHeaderSize]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		return nil, err
+	}
+	length := int(binary.BigEndian.Uint16(header[2:4]))
+	if !stun.IsMessage(header[:]) || length%4 != 0 {
+		return nil, errors.New("turn_invalid_stun_frame")
+	}
+	raw := make([]byte, stunHeaderSize+length)
+	copy(raw, header[:])
+	if _, err := io.ReadFull(conn, raw[stunHeaderSize:]); err != nil {
+		return nil, err
+	}
+	response := &stun.Message{Raw: raw}
+	if err := response.Decode(); err != nil {
+		return nil, errors.New("turn_invalid_stun_frame")
+	}
+	return response, nil
+}
+
+func checkTURNResponse(request, response *stun.Message) error {
+	if response.TransactionID != request.TransactionID || response.Type.Method != request.Type.Method ||
+		(response.Type.Class != stun.ClassSuccessResponse && response.Type.Class != stun.ClassErrorResponse) {
+		return errors.New("turn_unexpected_stun_response")
+	}
+	return nil
+}
+
+// The control stream can also carry indications and replies to earlier transactions.
 func rawSTUNTransaction(conn net.Conn, request *stun.Message) (*stun.Message, error) {
 	if _, err := conn.Write(request.Raw); err != nil {
 		return nil, err
 	}
-	head := make([]byte, stunHeaderSize)
 	for {
-		if _, err := io.ReadFull(conn, head); err != nil {
-			return nil, err
-		}
-		if !stun.IsMessage(head) {
-			return nil, errors.New("not a STUN message")
-		}
-		body := make([]byte, binary.BigEndian.Uint16(head[2:4]))
-		if _, err := io.ReadFull(conn, body); err != nil {
-			return nil, err
-		}
-		response := &stun.Message{Raw: append(head, body...)}
-		if err := response.Decode(); err != nil {
+		response, err := readSTUN(conn)
+		if err != nil {
 			return nil, err
 		}
 		if response.Type.Class == stun.ClassIndication {
@@ -78,6 +84,9 @@ func rawSTUNTransaction(conn net.Conn, request *stun.Message) (*stun.Message, er
 		}
 		if response.TransactionID != request.TransactionID {
 			continue
+		}
+		if err := checkTURNResponse(request, response); err != nil {
+			return nil, err
 		}
 		return response, nil
 	}
@@ -117,82 +126,68 @@ func withTimeout(ctx context.Context, conn net.Conn) (func() error, error) {
 	}), nil
 }
 
-// requestedFamily encodes REQUESTED-ADDRESS-FAMILY (0x0017): 0x01 = IPv4,
-// 0x02 = IPv6, plus three reserved zero bytes.
-func requestedFamily(ipv4 bool) stun.RawAttribute {
-	value := []byte{2, 0, 0, 0}
-	if ipv4 {
-		value[0] = 1
-	}
-	return stun.RawAttribute{Type: stun.AttrRequestedAddressFamily, Value: value}
-}
-
 func allocateRequest(ipv4 bool) *stun.Message {
-	return stun.MustBuild(
+	setters := []stun.Setter{
 		stun.TransactionID,
 		stun.NewType(stun.MethodAllocate, stun.ClassRequest),
 		stun.RawAttribute{Type: stun.AttrRequestedTransport, Value: []byte{6, 0, 0, 0}}, // 6 = TCP (RFC 6062)
-		requestedFamily(ipv4),
-		stun.Fingerprint,
-	)
+	}
+	if !ipv4 {
+		// IPv4 is the default when REQUESTED-ADDRESS-FAMILY is absent.
+		setters = append(setters, stun.RawAttribute{Type: stun.AttrRequestedAddressFamily, Value: []byte{2, 0, 0, 0}})
+	}
+	return stun.MustBuild(append(setters, stun.Fingerprint)...)
 }
 
 func stunError(response *stun.Message) error {
 	var code stun.ErrorCodeAttribute
 	if err := code.GetFrom(response); err == nil {
-		return fmt.Errorf("stun error %d (%s)", code.Code, code.Reason)
+		return &stun.TurnError{StunMessageType: response.Type, ErrorCodeAttr: code}
 	}
-	return fmt.Errorf("%s", response.Type)
+	return errors.New("turn_missing_error_code")
 }
 
-// detectTURNMode probes the server once: a success response to an
-// unauthenticated Allocate selects the anonymous dialer; any error response
-// (401/438/300/...) selects the Pion client, which handles the standard
-// credential flow.
-func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mode string, err error) {
-	// Tight budget: the Python manager marks the bridge as failed when the
-	// ready marker does not appear within 10 seconds of launch.
-	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
-	defer cancel()
+func (c config) probeTURNAnonymous(ctx context.Context, tlsConfig *tls.Config, ipv4 bool) error {
 	control, _, err := dialServer(ctx, net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), tlsConfig)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer control.Close()
 	clear, err := withTimeout(ctx, control)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer func() {
-		clear() // probe sockets are not transferred
-		// An internal timeout during best-effort release does not erase the
-		// observed mode, but explicit caller shutdown must not report it as ready.
-		if cause := parent.Err(); cause != nil {
-			mode, err = "", cause
-		}
-	}()
-	// Most open relays are IPv4-only; probe the IPv4 family first and fall
-	// back to the Pion client whenever the server answers with an error.
-	response, err := rawSTUNTransaction(control, allocateRequest(true))
+	defer clear()
+	response, err := rawSTUNTransaction(control, allocateRequest(ipv4))
 	if err != nil {
-		return "", err
+		return err
 	}
-	if response.Type.Class == stun.ClassSuccessResponse {
-		// The probe just created a real allocation. Closing the TCP control
-		// connection releases it on RFC-compliant servers; an explicit
-		// deallocation (RFC 5766 section 7.3: Refresh with LIFETIME 0) also
-		// covers servers that keep relayed ports reserved until expiry.
-		// Best effort: the mode decision does not depend on it.
-		release := stun.MustBuild(
-			stun.TransactionID,
-			stun.NewType(stun.MethodRefresh, stun.ClassRequest),
-			stun.RawAttribute{Type: stun.AttrLifetime, Value: make([]byte, 4)},
-			stun.Fingerprint,
-		)
-		_, _ = rawSTUNTransaction(control, release)
-		return "anonymous", nil
+	if response.Type.Class == stun.ClassErrorResponse {
+		return stunError(response)
 	}
-	return "pion", nil
+	if _, err := allocationLifetime(response); err != nil {
+		return err
+	}
+	// Release the probe allocation. A silent response must not delay startup.
+	release := stun.MustBuild(
+		stun.TransactionID,
+		stun.NewType(stun.MethodRefresh, stun.ClassRequest),
+		stun.RawAttribute{Type: stun.AttrLifetime, Value: make([]byte, 4)},
+		stun.Fingerprint,
+	)
+	_, _ = control.Write(release.Raw)
+	return ctx.Err()
+}
+
+func allocationLifetime(response *stun.Message) (time.Duration, error) {
+	value, err := response.Get(stun.AttrLifetime)
+	if errors.Is(err, stun.ErrAttributeNotFound) && response.Type.Method == stun.MethodAllocate {
+		return 600 * time.Second, nil
+	}
+	if err != nil || len(value) != 4 || binary.BigEndian.Uint32(value) == 0 {
+		return 0, errors.New("turn_invalid_allocation_lifetime")
+	}
+	return time.Duration(binary.BigEndian.Uint32(value)) * time.Second, nil
 }
 
 type rawAllocation struct {
@@ -249,6 +244,7 @@ func (a *rawAllocation) startRefresh(grantedAt time.Time, kill func()) {
 			}
 			if time.Since(grantedAt) >= granted {
 				// A stalled scheduler can wake after the known grant has expired.
+				diagnostic("turn_allocation_expired")
 				kill()
 				return
 			}
@@ -270,22 +266,23 @@ func (a *rawAllocation) startRefresh(grantedAt time.Time, kill func()) {
 			response, err := rawSTUNTransaction(a.control, refresh)
 			grantedAt = time.Now()
 			clearErr := a.control.SetDeadline(time.Time{})
+			select {
+			case <-a.closed:
+				return
+			default:
+			}
 			if err != nil || clearErr != nil || !grantedAt.Before(expires) || response.Type.Class != stun.ClassSuccessResponse {
-				a.stop()
+				diagnostic("turn_refresh_failed")
 				kill()
 				return
 			}
-			if value, err := response.Get(stun.AttrLifetime); err == nil && len(value) == 4 {
-				granted = time.Duration(binary.BigEndian.Uint32(value)) * time.Second
-			}
-			if next := refreshInterval(granted); next <= 0 {
-				// The server granted a zero lifetime: the allocation is gone.
-				a.stop()
+			granted, err = allocationLifetime(response)
+			if err != nil {
+				diagnostic("turn_invalid_refresh_lifetime")
 				kill()
 				return
-			} else {
-				timer.Reset(time.Until(grantedAt.Add(next)))
 			}
+			timer.Reset(time.Until(grantedAt.Add(refreshInterval(granted))))
 		}
 	}()
 }
@@ -324,18 +321,12 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	if response.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_allocate_failed: %w", stunError(response))
+		return nil, protocolError{"turn_allocate_failed", stunError(response)}
 	}
 	grantedAt := time.Now()
-	lifetime := 600 * time.Second
-	if value, err := response.Get(stun.AttrLifetime); err == nil && len(value) == 4 {
-		seconds := binary.BigEndian.Uint32(value)
-		if seconds == 0 {
-			// Unlike an omitted LIFETIME, an explicit zero means there is
-			// no live allocation. The setup owner still owns the control socket.
-			return nil, errors.New("turn_allocation_zero_lifetime")
-		}
-		lifetime = time.Duration(seconds) * time.Second
+	lifetime, err := allocationLifetime(response)
+	if err != nil {
+		return nil, err
 	}
 
 	// CreatePermission for the peer before Connect, matching the Pion client
@@ -352,7 +343,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	if response.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_permission_failed: %w", stunError(response))
+		return nil, protocolError{"turn_permission_failed", stunError(response)}
 	}
 
 	connect := stun.MustBuild(
@@ -366,7 +357,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	if response.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_connect_failed: %w", stunError(response))
+		return nil, protocolError{"turn_connect_failed", stunError(response)}
 	}
 	cid, err := response.Get(stun.AttrConnectionID)
 	if err != nil || len(cid) != 4 {
@@ -375,7 +366,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 
 	// RFC 6062 requires the same server transport address for both
 	// connections, exactly like the Pion path.
-	data, tcpData, err := dialServer(ctx, control.RemoteAddr().String(), tlsConfig)
+	data, _, err = dialServer(ctx, control.RemoteAddr().String(), tlsConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -387,38 +378,25 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	defer clearData()
-	adapter := &turnDataConn{TCPConn: tcpData, stream: data, binding: true}
 	bind := stun.MustBuild(
 		stun.TransactionID,
 		stun.NewType(stun.MethodConnectionBind, stun.ClassRequest),
 		stun.RawAttribute{Type: stun.AttrConnectionID, Value: cid},
 		stun.Fingerprint,
 	)
-	if _, err := adapter.Write(bind.Raw); err != nil {
+	if _, err := data.Write(bind.Raw); err != nil {
 		return nil, err
 	}
-	head := make([]byte, stunHeaderSize)
-	if _, err := adapter.Read(head); err != nil || !stun.IsMessage(head) {
-		return nil, errors.New("connection bind: invalid response")
-	}
-	body := make([]byte, binary.BigEndian.Uint16(head[2:4]))
-	if _, err := adapter.Read(body); err != nil {
+	bindResponse, err := readSTUN(data)
+	if err != nil {
 		return nil, err
 	}
-	bindResponse := &stun.Message{Raw: append(head, body...)}
-	if err := bindResponse.Decode(); err != nil {
+	if err := checkTURNResponse(bind, bindResponse); err != nil {
 		return nil, err
 	}
 	if bindResponse.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_connection_bind_failed: %w", stunError(bindResponse))
+		return nil, protocolError{"turn_connection_bind_failed", stunError(bindResponse)}
 	}
-	// Transaction ID 校验（2026-11 G-2）：行为异常的服务器可用任意成功响应
-	// 让绑定「成功」；与同文件 rawSTUNTransaction 的语义对齐，ID 不匹配
-	// 即拒绝。（数据连接不做 indication 跳过循环：绑定期内不该有旁路流量。）
-	if bindResponse.TransactionID != bind.TransactionID {
-		return nil, errors.New("connection bind: transaction mismatch")
-	}
-	adapter.binding = false
 	// Stop and join both setup callbacks before starting connection-owned work.
 	// A later cancel of the dial context must not touch either transferred socket.
 	if err := clearData(); err != nil {
@@ -449,5 +427,5 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 	// The dial context is cancelled by handleSOCKS right after this returns
 	// (same as the Pion path): the connection must survive it, ownership is
 	// purely cleanup-driven from here on.
-	return &managedConn{Conn: adapter, cleanup: kill}, nil
+	return &managedConn{Conn: data, cleanup: allocation.stop}, nil
 }

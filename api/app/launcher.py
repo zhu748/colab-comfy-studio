@@ -12,9 +12,12 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import webbrowser
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 
 def _ensure_env(root: Path, host: str, port: int, site_url: str | None) -> dict[str, str]:
@@ -55,14 +58,7 @@ def _ensure_env(root: Path, host: str, port: int, site_url: str | None) -> dict[
         print("  （密码保存在当前目录 .env 文件中，可随时查看或修改）")
         print("=" * 64)
 
-    config: dict[str, str] = {}
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        config[k.strip()] = v.strip()
-    return config
+    return {key: value for key, value in dotenv_values(env_path).items() if value is not None}
 
 
 def main() -> None:
@@ -79,8 +75,7 @@ def main() -> None:
     (root / "data").mkdir(parents=True, exist_ok=True)
     config = _ensure_env(root, args.host, args.port, args.site_url)
 
-    child_env = os.environ.copy()
-    child_env.update(config)
+    child_env = {**os.environ, **config}
     site_pkgs = root / "runtime" / "site-packages"
     if site_pkgs.is_dir():
         child_env["PYTHONPATH"] = f"{root / 'api'}{os.pathsep}{site_pkgs}"
@@ -98,7 +93,7 @@ def main() -> None:
     procs: list[subprocess.Popen] = []
     proxy_process: subprocess.Popen | None = None
 
-    def _shutdown(*_a):
+    def _shutdown(*_a, exit_code=0):
         children = [*procs, proxy_process] if proxy_process else procs
         for p in children:
             if p.poll() is None:
@@ -108,10 +103,40 @@ def main() -> None:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
-        raise SystemExit(0)
+                p.wait()
+        raise SystemExit(exit_code)
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
+
+    proxy_cmd = None
+    proxy_env = {key.upper(): value for key, value in child_env.items()}
+    if (proxy_env.get("COLAB_PROXY_URL", "").strip()
+            and proxy_env.get("COLAB_PROXY_HOST", "127.0.0.1").strip().lower() in {"localhost", "127.0.0.1"}
+            and child_env.get("STUDIO_OFFLINE_TEST") != "1"
+            and proxy_env.get("ENVIRONMENT") != "offline-test"):
+        proxy_cmd = [py, "-m", "app.gpu.colab_proxy"]
+        with tempfile.TemporaryDirectory(prefix="studio-colab-proxy-") as directory:
+            marker = Path(directory) / "ready"
+            proxy_process = subprocess.Popen(
+                [*proxy_cmd, "--ready-file", str(marker)], cwd=root, env=child_env,
+            )
+            deadline = time.monotonic() + 40
+            while proxy_process.poll() is None and time.monotonic() < deadline:
+                if marker.is_file():
+                    try:
+                        probe = subprocess.run(
+                            [*proxy_cmd, "--check-ready"], cwd=root, env=child_env,
+                            stderr=subprocess.DEVNULL, timeout=4,
+                        )
+                        if probe.returncode == 0 and proxy_process.poll() is None:
+                            break
+                    except subprocess.TimeoutExpired:
+                        pass
+                time.sleep(0.25)
+            else:
+                print("Colab 代理未就绪，请查看网关日志。", file=sys.stderr)
+                _shutdown(exit_code=1)
 
     for cmd in cmds:
         procs.append(subprocess.Popen(cmd, cwd=root, env=child_env))
@@ -124,7 +149,7 @@ def main() -> None:
     ready = False
     for _ in range(40):
         if any(p.poll() is not None for p in procs):
-            _shutdown()
+            _shutdown(exit_code=1)
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/api/health", timeout=2) as resp:
                 if resp.status == 200:
@@ -135,7 +160,7 @@ def main() -> None:
 
     if not ready:
         print("启动超时，请检查端口是否被占用。", file=sys.stderr)
-        _shutdown()
+        _shutdown(exit_code=1)
 
     print(f"Colab GPU Studio 已就绪：{url}")
     print("按 Ctrl+C 可停止全部服务。")
@@ -143,12 +168,6 @@ def main() -> None:
     if args.self_test:
         print("SELF_TEST_OK")
         _shutdown()
-
-    proxy_cmd = None
-    if (child_env.get("COLAB_PROXY_URL", "").strip()
-            and child_env.get("COLAB_PROXY_HOST", "127.0.0.1") == "127.0.0.1"):
-        proxy_cmd = [py, "-m", "app.gpu.colab_proxy"]
-        proxy_process = subprocess.Popen(proxy_cmd, cwd=root, env=child_env)
 
     if not args.no_browser:
         try:
@@ -159,7 +178,7 @@ def main() -> None:
     while True:
         for p in procs:
             if p.poll() is not None:
-                _shutdown()
+                _shutdown(exit_code=1)
         if proxy_cmd and proxy_process is not None and proxy_process.poll() not in (None, 2):
             time.sleep(5)
             proxy_process = subprocess.Popen(proxy_cmd, cwd=root, env=child_env)
