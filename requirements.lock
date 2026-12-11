@@ -183,6 +183,8 @@ python-multipart==0.0.33
     # via
     #   colab-gpu-studio
     #   mcp
+python-socks==3.2.2
+    # via colab-gpu-studio
 pywin32==312 ; sys_platform == 'win32'
     # via mcp
 pywin32-ctypes==0.2.3 ; python_full_version >= '3.12' and sys_platform == 'win32'
@@ -214,6 +216,8 @@ secretstorage==3.5.0 ; python_full_version >= '3.12' and sys_platform == 'linux'
     # via keyring
 shellingham==1.5.4 ; python_full_version >= '3.12'
     # via typer
+socksio==1.0.0
+    # via httpx
 sqlalchemy==2.1.6
     # via
     #   alembic

@@ -96,12 +96,14 @@ def main() -> None:
     ]
 
     procs: list[subprocess.Popen] = []
+    proxy_process: subprocess.Popen | None = None
 
     def _shutdown(*_a):
-        for p in procs:
+        children = [*procs, proxy_process] if proxy_process else procs
+        for p in children:
             if p.poll() is None:
                 p.terminate()
-        for p in procs:
+        for p in children:
             try:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -142,6 +144,12 @@ def main() -> None:
         print("SELF_TEST_OK")
         _shutdown()
 
+    proxy_cmd = None
+    if (child_env.get("COLAB_PROXY_URL", "").strip()
+            and child_env.get("COLAB_PROXY_HOST", "127.0.0.1") == "127.0.0.1"):
+        proxy_cmd = [py, "-m", "app.gpu.colab_proxy"]
+        proxy_process = subprocess.Popen(proxy_cmd, cwd=root, env=child_env)
+
     if not args.no_browser:
         try:
             webbrowser.open(url)
@@ -152,6 +160,9 @@ def main() -> None:
         for p in procs:
             if p.poll() is not None:
                 _shutdown()
+        if proxy_cmd and proxy_process is not None and proxy_process.poll() not in (None, 2):
+            time.sleep(5)
+            proxy_process = subprocess.Popen(proxy_cmd, cwd=root, env=child_env)
         time.sleep(1)
 
 

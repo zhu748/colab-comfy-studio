@@ -25,6 +25,7 @@ import httpx
 
 from app.security import decrypt_secret
 
+from . import colab_proxy
 from .google import GoogleService
 from .node_persistence import env_flag
 from .runtime_worker import (
@@ -53,7 +54,9 @@ def _prefer_ipv4_direct() -> bool:
 
     Avoids dual-stack read/open stalls observed on IPv4-only Docker bridges.
     """
-    if os.getenv("COLAB_TUNNEL_FORCE_IPV4", "1").strip().lower() in {"0", "false", "off", "no"}:
+    if colab_proxy.enabled() or os.getenv("COLAB_TUNNEL_FORCE_IPV4", "1").strip().lower() in {
+        "0", "false", "off", "no",
+    }:
         return False
     return not any(
         os.getenv(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
@@ -71,7 +74,7 @@ def _make_colab_http_client(timeout: float) -> httpx.Client:
             )
         except OSError:
             pass
-    return httpx.Client(timeout=http_timeout, follow_redirects=False)
+    return httpx.Client(timeout=http_timeout, follow_redirects=False, **colab_proxy.proxy_options())
 
 
 def _connect_ipv4_socket(ws_url: str, timeout: float) -> socket.socket | None:
@@ -978,6 +981,7 @@ class MCPGPUExecutor:
             ws_open_s = 0.0
             try:
                 ws_kwargs: dict[str, Any] = {
+                    **colab_proxy.proxy_options(),
                     "additional_headers": {
                         "X-Colab-Client-Agent": "colab-cli",
                         "X-Colab-Runtime-Proxy-Token": proxy_token,

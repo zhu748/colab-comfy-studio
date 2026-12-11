@@ -1392,6 +1392,7 @@ class GoogleColabProvider:
 
         if run_kernel_exec and proxy_status == "ok" and kernel_id and proxy_url and proxy_token:
             try:
+                from . import colab_proxy
                 from .mcp import MCPGPUExecutor, _connect_ipv4_socket
 
                 custom_ws = ws_connect_fn is not None
@@ -1441,6 +1442,7 @@ class GoogleColabProvider:
                     "max_size": 4 * 1024 * 1024,
                 }
                 if not custom_ws:
+                    ws_kwargs.update(colab_proxy.proxy_options())
                     sock = _connect_ipv4_socket(ws_url, 6.0)
                     if sock is not None:
                         ws_kwargs["sock"] = sock

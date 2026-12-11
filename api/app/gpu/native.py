@@ -1132,10 +1132,11 @@ def _runtime_deleted(repo, lease):
     if lease.get("provider") != "colab" or not lease.get("account_id") or not isinstance(handle, dict):
         return False
     from .colab import GoogleColabProvider, runtime_status
+    from .colab_proxy import proxy_options
 
     try:
         handle = {**handle, "job_id": lease.get("owner_job_id"), "owner_job_id": lease.get("owner_job_id")}
-        with httpx.Client(timeout=10) as client:
+        with httpx.Client(timeout=10, **proxy_options()) as client:
             provider = GoogleColabProvider(repo, lease["owner_id"], account_id=lease["account_id"], client=client)
             return runtime_status(provider.inspect(handle)) == "missing"
     except Exception:

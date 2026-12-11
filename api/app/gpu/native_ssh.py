@@ -13,8 +13,9 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 from websockets.asyncio.client import connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import InvalidStatus, ProxyError
 
+from . import colab_proxy
 from .native_connection import NativeProbe, NativeSshSessionRef, is_fizgig_lease, startup_deadline
 
 with warnings.catch_warnings():
@@ -320,7 +321,7 @@ class ColabSshTunnelManager:
                 additional_headers={"X-Colab-Ssh-Pubkey": key.export_public_key().decode().strip(),
                                     "X-Colab-Client-Agent": "colab-cli"},
                 open_timeout=10, close_timeout=1, compression=None, max_size=4 * 1024 * 1024,
-                logger=wire_log, **ipv4,
+                logger=wire_log, **ipv4, **colab_proxy.proxy_options(),
             )
             sock, bridge = socket.socketpair()
             bridge.setblocking(False)
@@ -345,7 +346,7 @@ class ColabSshTunnelManager:
             return MISMATCH, None
         except InvalidStatus as exc:
             return self._http_failure(exc.response), None
-        except (OSError, TimeoutError, asyncssh.Error):
+        except (OSError, TimeoutError, ProxyError, asyncssh.Error):
             return TRANSIENT, None
         finally:
             if not ready:

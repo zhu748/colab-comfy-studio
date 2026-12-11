@@ -208,6 +208,7 @@ uv run python scripts/offline_server.py --port 18788
 | `GPU_ACTIVE_KEEPALIVE` / `GPU_IN_VM_SELF_HEAL` / `GPU_AUTO_RECOVERY_ENABLED` | `1` / `1` / `0` | L0 活跃保活、L1/L2 同机自愈与 L3 跨机自动重建开关 |
 | `NATIVE_*` 冷启动加速开关组 | `1` | 如 `NATIVE_FAST_SCAN`、`NATIVE_USE_UV`、`NATIVE_ENV_CACHE` 等，可按项置 `0` 回退 |
 | `PROMPT_LIBRARY_PROXY_URL` / `LLM_HTTP_PROXY` / `LLM_ALLOW_PRIVATE_ENDPOINTS` | 空 / 空 / `0` | 提示词图库外部代理、LLM 外发代理与内网端点白名单控制 |
+| `COLAB_PROXY_URL` | 空 | Studio 后端连接 Google 的 TURN、TURNS 或 SSTP 节点地址。见 [Colab 出站代理](docs/COLAB_PROXY.md)。 |
 | `LORA_TRAINING_ENABLED` / `LORA_FIZGIG_PUBLIC_URL` / `LORA_FIZGIG_LISTEN_PORT` | `1` / 空 / `0` | LoRA 炼丹服务端总开关与原生 Fizgig WebUI 独立 HTTPS 域名或本地端口（详见 [LoRA 炼丹指南](docs/LORA_TRAINING.md)） |
 
 ### 备份、恢复与版本升级

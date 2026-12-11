@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     encryption_key: str = ""
     session_secret: str = ""
     environment: str = "development"
+    colab_proxy_url: SecretStr = SecretStr("")
+    colab_proxy_host: str = "127.0.0.1"
+    colab_proxy_port: int = Field(default=18790, ge=1024, le=65535)
+    colab_proxy_bridge_bin: str = ""
     max_upload_bytes: int = 100 * 1024 * 1024
     allowed_hosts: list[str] = []
     studio_api_token: str = ""

@@ -12,6 +12,8 @@
 
 ## 第一步：连接 Google Colab 算力
 
+如果 Studio 服务器通过 TURN、TURNS 或 SSTP 访问 Google，可在授权前配置 [Colab 出站代理](COLAB_PROXY.md)。
+
 ### 方式 A：网页内置 Colab CLI 授权（推荐 · 已完整实测）
 
 官方 Docker 镜像与 Python 3.12+ 运行环境已内置 `google-colab-cli` 客户端定义（源码不硬编码任何密钥）。在网页端 2 步即可完成授权：

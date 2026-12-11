@@ -27,6 +27,7 @@ from app.config import settings
 from app.security import decrypt_secret, encrypt_secret
 
 from .account_health import SCOPES, UNHEALTHY, credential_state, scope_sufficient
+from .colab_proxy import proxy_options
 from .credential_lifecycle import health_patch, invalidate_drive_caches, save_authorization
 
 log = logging.getLogger(__name__)
@@ -167,6 +168,7 @@ def _shared_httpx_client() -> httpx.Client:
                 timeout=httpx.Timeout(10.0),
                 follow_redirects=False,
                 limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                **proxy_options(),
             )
         return _SHARED_HTTPX_CLIENT
 
@@ -302,7 +304,7 @@ class GoogleService:
                 self._client = _shared_httpx_client()
                 self._owns_client = False
             else:
-                self._client = httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False)
+                self._client = httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False, **proxy_options())
                 self._owns_client = True
         return self._client
 

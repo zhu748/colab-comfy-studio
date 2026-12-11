@@ -27,3 +27,4 @@ logs/
 *credentials*.json
 client_secret*.json
 secrets/
+/bin/colab-proxy-bridge

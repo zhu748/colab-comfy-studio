@@ -16,6 +16,7 @@ import httpx
 
 from app.security import decrypt_secret, encrypt_secret
 
+from .colab_proxy import proxy_options
 from .google import GoogleError, GoogleService
 
 
@@ -75,7 +76,9 @@ class DriveStorage:
             raise DriveError("DriveStorage需要Repository和owner_id")
         self.account_id = self._resolve_storage_account_id(raw_account_id)
         resolved_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
-        self.client = client or httpx.Client(timeout=resolved_timeout, follow_redirects=False, trust_env=False)
+        self.client = client or httpx.Client(
+            timeout=resolved_timeout, follow_redirects=False, trust_env=False, **proxy_options(),
+        )
         self._owns_client = client is None
         self.google = google or GoogleService(store, self.owner_id, account_id=self.account_id, client=self.client)
         self._injected_google = google is not None
